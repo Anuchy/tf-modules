@@ -1,44 +1,47 @@
+
 locals {
-  # Blank region => default region, blank key_name => instance ka naam (key pair root/KEY module me banti hai)
+  # Blank region => default region, blank key_name => instance ka naam
   with_region = {
     for k, v in var.ec2_instances : k => merge(v, {
-      region   = coalesce(v.region, var.default_region)
-      key_name = coalesce(v.key_name, k)
-      # "" ya line na ho => koi userdata file nahi
+      region        = coalesce(v.region, var.default_region)
+      key_name      = coalesce(v.key_name, k)
       userdata_file = v.userdata_file == "" ? null : v.userdata_file
     })
   }
 
-  # subnet_id, SG IDs aur data volumes resolve
+  # Subnet ID, SG IDs aur data volumes resolve
   resolved = {
     for k, v in local.with_region : k => merge(v, {
       subnet_id          = var.network[k].subnet_id
       vpc_id             = var.network[k].vpc_id
       security_group_ids = var.network[k].security_group_ids
 
-      # size khali/0 => entry skip. device khali => list position se (Linux xvdb.., Windows xvdf..)
       disks = [
-        for i, d in(v.data_volumes == null ? [] : v.data_volumes) : {
-          device     = d.device != null && d.device != "" ? d.device : "xvd${substr(v.os_type == "windows" ? "fghijklmnop" : "bcdefghijklmnop", i, 1)}"
-          size       = tonumber(d.size)
-          type       = d.type != null && d.type != "" ? d.type : (var.default_volume_type != "" ? var.default_volume_type : "gp3")
-          iops       = d.iops == null || d.iops == "" ? null : tonumber(d.iops)
+        for i, d in (v.data_volumes == null ? [] : v.data_volumes) : {
+          device = d.device != null && d.device != "" ? d.device : "xvd${substr(v.os_type == "windows" ? "fghijklmnop" : "bcdefghijklmnop", i, 1)}"
+          size   = tonumber(d.size)
+          type   = d.type != null && d.type != "" ? d.type : (var.default_volume_type != "" ? var.default_volume_type : "gp3")
+
+          iops = d.iops == null || d.iops == "" ? null : tonumber(d.iops)
+
           throughput = d.throughput == null || d.throughput == "" ? null : tonumber(d.throughput)
         } if !contains(["", "0"], d.size == null ? "" : d.size)
       ]
 
-      # null ya "" => AMI ka default
       root_volume_size = v.root_volume_size == null || v.root_volume_size == "" ? null : tonumber(v.root_volume_size)
       root_volume_type = v.root_volume_type == "" ? null : v.root_volume_type
     })
   }
 
-  # Ek map entry = ek EC2. "-1" suffix rakha hai taaki pehle se bane resources replace na hon
+  # One map entry = one EC2
   instances = {
-    for name, v in local.resolved : "${name}-1" => merge(v, { base_name = name, index = 1 })
+    for name, v in local.resolved : "${name}-1" => merge(v, {
+      base_name = name
+      index     = 1
+    })
   }
 
-  # Har instance ke har data volume ki ek entry: "<name>-1|xvdb"
+  # Har instance ke data volumes
   volumes = merge([
     for k, v in local.instances : {
       for d in v.disks : "${k}|${d.device}" => merge(d, {
@@ -51,34 +54,35 @@ locals {
     }
   ]...)
 
-  # Outputs ke liye: instance name => ["<name>-1", "<name>-2", ...]
   instance_keys = {
     for name, v in local.resolved : name => ["${name}-1"]
   }
 
-  # Common tags ("Name" alag se lagta hai)
+  # Common tags
   common_tags = {
     for name, v in local.resolved : name => {
-      "name"          = v.tags.name
-      "project"       = v.tags.project
+      name          = v.tags.name
+      project       = v.tags.project
       "business unit" = v.tags.business_unit
-      "environment"   = v.tags.environment
-      "owner"         = v.tags.owner
-      "application"   = v.tags.application
-      "description"   = v.tags.description
+      environment   = v.tags.environment
+      owner         = v.tags.owner
+      application   = v.tags.application
+      description   = v.tags.description
     }
   }
 
-  # IAM tag keys case-insensitive hote hain ("Name" aur "name" duplicate maane jate hain),
-  # isliye IAM role/profile ke liye lowercase "name" tag hata dete hain (Name alag se lagta hai)
+  # IAM tags
   iam_tags = {
-    for name, t in local.common_tags : name => { for k, v in t : k => v if k != "name" }
+    for name, t in local.common_tags : name => {
+      for k, v in t : k => v if k != "name"
+    }
   }
 }
 
 ############################################################################
-# IAM (global) - har instance name ka apna role + profile
+# IAM ROLE
 ############################################################################
+
 resource "aws_iam_role" "role" {
   for_each = local.resolved
 
@@ -90,33 +94,52 @@ resource "aws_iam_role" "role" {
     Statement = [{
       Action    = "sts:AssumeRole"
       Effect    = "Allow"
-      Principal = { Service = "ec2.amazonaws.com" }
+      Principal = {
+        Service = "ec2.amazonaws.com"
+      }
     }]
   })
 
-  tags = merge(local.iam_tags[each.key], { Name = "${each.value.tags.Name}-role" })
+  tags = merge(local.iam_tags[each.key], {
+    Name = "${each.value.tags.Name}-role"
+  })
 }
 
-# Default policy 1: AmazonSSMManagedInstanceCore
+############################################################################
+# DEFAULT POLICY 1 - SSM
+############################################################################
+
 resource "aws_iam_role_policy_attachment" "ssm" {
-  for_each   = aws_iam_role.role
+  for_each = aws_iam_role.role
+
   role       = each.value.name
   policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
 }
 
-# Default policy 2: CloudWatchAgentServerPolicy
+############################################################################
+# DEFAULT POLICY 2 - CLOUDWATCH
+############################################################################
+
 resource "aws_iam_role_policy_attachment" "cloudwatch" {
-  for_each   = aws_iam_role.role
+  for_each = aws_iam_role.role
+
   role       = each.value.name
   policy_arn = "arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy"
 }
 
-# Optional extra policies (per instance, tfvars se)
+############################################################################
+# ADDITIONAL POLICIES
+############################################################################
+
 resource "aws_iam_role_policy_attachment" "additional" {
   for_each = {
     for p in flatten([
       for name, v in local.resolved : [
-        for arn in v.additional_policy_arns : { key = "${name}|${arn}", name = name, arn = arn }
+        for arn in v.additional_policy_arns : {
+          key  = "${name}|${arn}"
+          name = name
+          arn  = arn
+        }
       ]
     ]) : p.key => p
   }
@@ -125,18 +148,25 @@ resource "aws_iam_role_policy_attachment" "additional" {
   policy_arn = each.value.arn
 }
 
+############################################################################
+# IAM INSTANCE PROFILE
+############################################################################
+
 resource "aws_iam_instance_profile" "profile" {
   for_each = local.resolved
 
   name = "${each.key}-profile"
   role = aws_iam_role.role[each.key].name
 
-  tags = merge(local.iam_tags[each.key], { Name = "${each.value.tags.Name}-profile" })
+  tags = merge(local.iam_tags[each.key], {
+    Name = "${each.value.tags.Name}-profile"
+  })
 }
 
 ############################################################################
-# EC2
+# EC2 INSTANCE
 ############################################################################
+
 resource "aws_instance" "instance" {
   for_each = local.instances
 
@@ -148,28 +178,24 @@ resource "aws_instance" "instance" {
   key_name               = each.value.key_name
   iam_instance_profile   = aws_iam_instance_profile.profile[each.value.base_name].name
   monitoring             = true
-  get_password_data      = (each.value.os_type == "windows" ? true : false)
+  get_password_data      = each.value.os_type == "windows" ? true : false
 
-  # Deletion protection toggle
+  # Deletion protection
   disable_api_termination = each.value.deletion_protection
 
-  # CRLF hata duser_data_base64 = (
-  each.value.userdata_file != null
-  ? base64encode(
-      replace(
-        file("${path.module}/../userdata/${each.value.userdata_file}"),
-        "\r",
-        ""
-      )
+  # User data script
+  user_data_base64 = each.value.userdata_file != null ? base64encode(
+    replace(
+      file("${path.module}/../userdata/${each.value.userdata_file}"),
+      "\r",
+      ""
     )
-  : null
-)ete hain, warna Windows par edit ki hui .sh Linux me fail hoti hai
-  
+  ) : null
 
   root_block_device {
-    encrypted   = each.value.ebs_encryption   # EBS encryption toggle
-    volume_size = each.value.root_volume_size # null = AMI ka default
-    volume_type = each.value.root_volume_type # null = AMI ka default
+    encrypted   = each.value.ebs_encryption
+    volume_size = each.value.root_volume_size
+    volume_type = each.value.root_volume_type
   }
 
   tags = merge(local.common_tags[each.value.base_name], {
@@ -177,7 +203,6 @@ resource "aws_instance" "instance" {
   })
 
   lifecycle {
-    # Prevents instance replacement on AMI change (optional, set to your liking)
     ignore_changes = [ami]
 
     precondition {
@@ -194,8 +219,9 @@ resource "aws_instance" "instance" {
 }
 
 ############################################################################
-# Data volumes (har instance ke apne)
+# EBS DATA VOLUMES
 ############################################################################
+
 resource "aws_ebs_volume" "data" {
   for_each = local.volumes
 
@@ -212,27 +238,32 @@ resource "aws_ebs_volume" "data" {
   })
 
   lifecycle {
-    # Instance replace hone par data volume delete/recreate na ho
     ignore_changes = [availability_zone]
   }
 }
 
+############################################################################
+# EBS VOLUME ATTACHMENT
+############################################################################
+
 resource "aws_volume_attachment" "data" {
   for_each = local.volumes
 
-  region      = each.value.region
-  device_name = each.value.device
-  volume_id   = aws_ebs_volume.data[each.key].id
-  instance_id = aws_instance.instance[each.value.instance].id
-
+  region                         = each.value.region
+  device_name                    = each.value.device
+  volume_id                      = aws_ebs_volume.data[each.key].id
+  instance_id                    = aws_instance.instance[each.value.instance].id
   stop_instance_before_detaching = true
 }
 
 ############################################################################
-# Elastic IP (enable_eip = true wale instances par)
+# ELASTIC IP
 ############################################################################
+
 resource "aws_eip" "eip" {
-  for_each = { for k, v in local.instances : k => v if v.enable_eip }
+  for_each = {
+    for k, v in local.instances : k => v if v.enable_eip
+  }
 
   region   = each.value.region
   instance = aws_instance.instance[each.key].id
@@ -242,3 +273,4 @@ resource "aws_eip" "eip" {
     Name = "${each.value.tags.Name}-eip-${each.value.index}"
   })
 }
+
