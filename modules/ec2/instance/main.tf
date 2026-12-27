@@ -153,8 +153,18 @@ resource "aws_instance" "instance" {
   # Deletion protection toggle
   disable_api_termination = each.value.deletion_protection
 
-  # CRLF hata dete hain, warna Windows par edit ki hui .sh Linux me fail hoti hai
-  user_data_base64 = (each.value.userdata_file != null ? base64encode(replace(file("${path.root}/userdata/${each.value.userdata_file}"), "\r", "")) : null)
+  # CRLF hata duser_data_base64 = (
+  each.value.userdata_file != null
+  ? base64encode(
+      replace(
+        file("${path.module}/../userdata/${each.value.userdata_file}"),
+        "\r",
+        ""
+      )
+    )
+  : null
+)ete hain, warna Windows par edit ki hui .sh Linux me fail hoti hai
+  
 
   root_block_device {
     encrypted   = each.value.ebs_encryption   # EBS encryption toggle
